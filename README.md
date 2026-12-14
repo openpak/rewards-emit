@@ -47,3 +47,27 @@ Unset: the memory queue, exactly as before. `source` isolates each service's row
 
 - `rw.LoadState(name) ([]byte, bool)` / `rw.SaveState(name, v)` read and write `emit.emit_state` (no-ops without a DB).
 - `rw.PersistSessions(name, sessions)` restores the session clock now and saves it on every tick; call it before `Watch`.
+
+## Shared wallet
+
+Use one stateless client per title and platform. Enable only the operations the game supports.
+
+```go
+wallet := emit.Wallet{
+    Profile: emit.Profile{Game: "example-racer", Namespace: "switch",
+        Inventory: true, Shop: true, Redeem: true, Currency: "TOKENS"},
+    URL: rewardsURL, Key: eventsKey,
+}
+inv, err := wallet.InventoryFor(ctx, subject, previousETag)
+```
+
+Keep the previous snapshot only for that authenticated subject. On Unchanged, reuse it.
+Otherwise replace it and map Balance to the cosmetic currency. Offers returns prices,
+Buy takes the displayed price and a stable transaction ID, and SetEquipped reports a slot.
+Retry an ambiguous purchase with the same ID. Recheck inventory after checkout.
+Profiles describe protocol support and do not authorize callers.
+
+For transactional event delivery use Client.EnqueueTx with the same PostgreSQL
+database and source as the durable emitter. Return the error to the transaction
+owner so a failed insert rolls back together with the game result. The usual
+queue age limit and event acceptance window still apply. Monitor dropped events.

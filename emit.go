@@ -156,6 +156,16 @@ func (c *Client) Event(e Event) {
 	if !c.Enabled() || e.ID == "" || e.Metric == "" {
 		return
 	}
+	w := c.wire(e)
+	defer func() { _ = recover() }() // a send on a channel closed by a racing Close
+	select {
+	case c.q <- w:
+	default:
+		c.dropped.Add(1)
+	}
+}
+
+func (c *Client) wire(e Event) wireEvent {
 	if e.At.IsZero() {
 		e.At = time.Now()
 	}
@@ -164,12 +174,7 @@ func (c *Client) Event(e Event) {
 	if w.Delta == 0 && len(e.Keys) == 0 && len(e.KeyPlayers) == 0 {
 		w.Delta = 1
 	}
-	defer func() { _ = recover() }() // a send on a channel closed by a racing Close
-	select {
-	case c.q <- w:
-	default:
-		c.dropped.Add(1)
-	}
+	return w
 }
 
 // Close stops accepting events and tries to deliver what is queued until ctx ends.
