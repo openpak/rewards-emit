@@ -45,8 +45,18 @@ channel to the database. Rows older than `MaxAge` (default 7 days when DB-backed
 If the database is unreachable at start the client logs loudly, uses the memory queue and retries the connection.
 Unset: the memory queue, exactly as before. `source` isolates each service's rows in the shared database.
 
-- `rw.LoadState(name) ([]byte, bool)` / `rw.SaveState(name, v)` read and write `emit.emit_state` (no-ops without a DB).
+- `rw.LoadState(name) ([]byte, bool)` / `rw.SaveState(name, v)` read and write `emit.emit_state` (over Postgres when `DatabaseURL` is set, or over HTTP when `StateURL` / `REWARDS_STATE_URL` is set; no-ops otherwise).
 - `rw.PersistSessions(name, sessions)` restores the session clock now and saves it on every tick; call it before `Watch`.
+
+## Centralized spooler (`cmd/emitd`)
+
+Instead of giving every game server its own PostgreSQL connection pool and outbox poller, run one `emitd` container per host (`ghcr.io/openpak/rewards-emit:latest`). `emitd` exposes:
+
+- `POST /internal/v1/events` — wire-compatible with `rewards`; persists rows into `emit.outbox` and wakes one central drainer immediately.
+- `GET /internal/v1/state/{source}/{name}` and `PUT /internal/v1/state/{source}/{name}` — HTTP-backed `emit.emit_state` for session clocks (`REWARDS_STATE_URL`).
+- `GET /healthz` — Postgres readiness, queued row count and oldest pending age.
+
+`emitd` listens on `EMITD_LISTEN_ADDR` (default `:20185`), uses `EMITD_DATABASE_URL` (or `REWARDS_EMIT_DATABASE_URL` / `*_FILE`), forwards to `EMITD_REWARDS_URL` with `EMITD_REWARDS_KEY`, and also wakes on PostgreSQL `LISTEN emit_outbox` for external `EnqueueTx` inserts. Game servers simply point `REWARDS_EVENTS_URL` (and optionally `REWARDS_STATE_URL`) at `emitd` and leave `REWARDS_EMIT_DATABASE_URL` unset.
 
 ## Shared wallet
 

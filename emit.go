@@ -72,6 +72,8 @@ type Config struct {
 	HTTP   *http.Client
 	// DatabaseURL (REWARDS_EMIT_DATABASE_URL) makes the queue durable in Postgres (schema "emit").
 	DatabaseURL string
+	// StateURL (REWARDS_STATE_URL) enables HTTP LoadState/SaveState against emitd without a local DB pool.
+	StateURL string
 
 	store store // tests inject a fake
 }
@@ -101,7 +103,7 @@ func FromEnv(source string) *Client {
 		}
 	}
 	return New(Config{URL: os.Getenv("REWARDS_EVENTS_URL"), Key: key, Source: source,
-		DatabaseURL: os.Getenv("REWARDS_EMIT_DATABASE_URL")})
+		DatabaseURL: os.Getenv("REWARDS_EMIT_DATABASE_URL"), StateURL: os.Getenv("REWARDS_STATE_URL")})
 }
 
 // New starts the background sender. With no URL or Key the client is disabled.
@@ -242,38 +244,48 @@ func (c *Client) persist(w wireEvent) bool {
 	return true
 }
 
-// LoadState reads a durable value kept for this source. It reports false without a database.
+// LoadState reads a durable value kept for this source. Uses Postgres when configured,
+// otherwise HTTP StateURL (emitd) when configured, otherwise reports false.
 func (c *Client) LoadState(name string) ([]byte, bool) {
 	if c == nil {
 		return nil, false
 	}
-	st := c.store()
-	if st == nil {
-		return nil, false
+	if st := c.store(); st != nil {
+		ctx, cancel := dbctx()
+		defer cancel()
+		v, ok, err := st.loadState(ctx, c.cfg.Source, name)
+		if err != nil {
+			log.Printf("rewards-emit: load state %q: %v", name, err)
+			return nil, false
+		}
+		return v, ok
 	}
-	ctx, cancel := dbctx()
-	defer cancel()
-	v, ok, err := st.loadState(ctx, c.cfg.Source, name)
-	if err != nil {
-		log.Printf("rewards-emit: load state %q: %v", name, err)
-		return nil, false
+	if c.cfg.StateURL != "" && c.cfg.Key != "" && c.cfg.Source != "" {
+		ctx, cancel := dbctx()
+		defer cancel()
+		return c.httpLoadState(ctx, name)
 	}
-	return v, ok
+	return nil, false
 }
 
-// SaveState stores a durable value for this source. It does nothing without a database.
+// SaveState stores a durable value for this source. Uses Postgres when configured,
+// otherwise HTTP StateURL (emitd) when configured, otherwise does nothing.
 func (c *Client) SaveState(name string, v []byte) {
 	if c == nil {
 		return
 	}
-	st := c.store()
-	if st == nil {
+	if st := c.store(); st != nil {
+		ctx, cancel := dbctx()
+		defer cancel()
+		if err := st.saveState(ctx, c.cfg.Source, name, v); err != nil {
+			log.Printf("rewards-emit: save state %q: %v", name, err)
+		}
 		return
 	}
-	ctx, cancel := dbctx()
-	defer cancel()
-	if err := st.saveState(ctx, c.cfg.Source, name, v); err != nil {
-		log.Printf("rewards-emit: save state %q: %v", name, err)
+	if c.cfg.StateURL != "" && c.cfg.Key != "" && c.cfg.Source != "" {
+		ctx, cancel := dbctx()
+		defer cancel()
+		c.httpSaveState(ctx, name, v)
 	}
 }
 
