@@ -42,6 +42,8 @@ func openPG(ctx context.Context, url string) (store, error) {
 		return nil, err
 	}
 	cfg.MaxConns = 2
+	cfg.MinConns = 0
+	cfg.MaxConnIdleTime = 2 * time.Minute
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, err

@@ -41,7 +41,7 @@ Set `REWARDS_EMIT_DATABASE_URL` (or `Config.DatabaseURL`) and the client keeps i
 (created on first start; role needs CREATE on the database). `Event` still never blocks: it hands the event to a
 channel and a writer inserts it at once into `emit.outbox(source, event_id, payload, created)`; the sender posts pending
 rows oldest first and deletes them on success (rewards dedupes by event id, so retries are safe). `Close` flushes the
-channel to the database. Rows older than `MaxAge` (default 7 days when DB-backed) are purged. Pool is 2 connections.
+channel to the database. Rows older than `MaxAge` (default 7 days when DB-backed) are purged hourly (and on startup/shutdown), and idle databases are only polled on enqueue (plus a 5-minute safety-net check). Pool is max 2 connections (idle connections close after 2 minutes).
 If the database is unreachable at start the client logs loudly, uses the memory queue and retries the connection.
 Unset: the memory queue, exactly as before. `source` isolates each service's rows in the shared database.
 

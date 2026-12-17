@@ -86,8 +86,9 @@ type Client struct {
 	dropped atomic.Int64
 	sent    atomic.Int64
 
-	smu sync.RWMutex
-	st  store // nil until the database is reachable (or never, without DatabaseURL)
+	smu     sync.RWMutex
+	st      store // nil until the database is reachable (or never, without DatabaseURL)
+	dbDirty atomic.Bool
 }
 
 // FromEnv builds a Client from REWARDS_EVENTS_URL and REWARDS_EVENTS_KEY (or
@@ -132,6 +133,7 @@ func New(cfg Config) *Client {
 	c.cfg.URL = strings.TrimRight(c.cfg.URL, "/")
 	c.q = make(chan wireEvent, c.cfg.QueueSize)
 	c.st = cfg.store
+	c.dbDirty.Store(true)
 	if c.st == nil && cfg.DatabaseURL != "" {
 		c.connect()
 	}
@@ -212,6 +214,7 @@ func (c *Client) connect() {
 	c.smu.Lock()
 	c.st = st
 	c.smu.Unlock()
+	c.dbDirty.Store(true)
 	log.Printf("rewards-emit: durable queue in Postgres (schema emit, source %s)", c.cfg.Source)
 }
 
@@ -235,6 +238,7 @@ func (c *Client) persist(w wireEvent) bool {
 		log.Printf("rewards-emit: database write failed (%v); holding in memory", err)
 		return false
 	}
+	c.dbDirty.Store(true)
 	return true
 }
 
@@ -275,14 +279,16 @@ func (c *Client) SaveState(name string, v []byte) {
 
 // deliverDB sends pending rows oldest first until none are left, a batch fails, or (when final) once.
 // It reports whether the database queue is drained or delivery should back off.
-func (c *Client) deliverDB(st store) bool {
-	ctx, cancel := dbctx()
-	if n, err := st.purge(ctx, c.cfg.Source, time.Now().Add(-c.cfg.MaxAge)); err != nil {
-		log.Printf("rewards-emit: purge: %v", err)
-	} else if n > 0 {
-		c.dropped.Add(n)
+func (c *Client) deliverDB(st store, doPurge bool) bool {
+	if doPurge {
+		ctx, cancel := dbctx()
+		if n, err := st.purge(ctx, c.cfg.Source, time.Now().Add(-c.cfg.MaxAge)); err != nil {
+			log.Printf("rewards-emit: purge: %v", err)
+		} else if n > 0 {
+			c.dropped.Add(n)
+		}
+		cancel()
 	}
-	cancel()
 	for {
 		ctx, cancel := dbctx()
 		rows, err := st.pending(ctx, c.cfg.Source, c.cfg.Batch)
@@ -325,6 +331,12 @@ func (c *Client) run() {
 	backoff := time.Duration(0)
 	var next time.Time
 	lastConn := time.Now()
+	var lastPurge time.Time
+	var lastPoll time.Time
+	const (
+		idlePollInterval  = 5 * time.Minute
+		idlePurgeInterval = time.Hour
+	)
 	// drainMem moves memory-held events into the database once it is there.
 	drainMem := func() {
 		if c.store() == nil {
@@ -341,12 +353,23 @@ func (c *Client) run() {
 		}
 		drainMem()
 		if st := c.store(); st != nil {
-			if final || !time.Now().Before(next) {
-				if c.deliverDB(st) {
+			now := time.Now()
+			needPoll := final || c.dbDirty.Load() || now.Sub(lastPoll) >= idlePollInterval
+			if needPoll && (final || !now.Before(next)) {
+				needPurge := lastPurge.IsZero() || now.Sub(lastPurge) >= idlePurgeInterval
+				c.dbDirty.Store(false)
+				if c.deliverDB(st, needPurge) {
 					backoff = 0
-				} else if !final {
-					backoff = min(max(backoff*2, time.Second), time.Minute)
-					next = time.Now().Add(backoff)
+					lastPoll = now
+					if needPurge {
+						lastPurge = now
+					}
+				} else {
+					c.dbDirty.Store(true)
+					if !final {
+						backoff = min(max(backoff*2, time.Second), time.Minute)
+						next = now.Add(backoff)
+					}
 				}
 			}
 			if len(buf) == 0 {

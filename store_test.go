@@ -17,9 +17,11 @@ type fakeRow struct {
 }
 
 type fakeStore struct {
-	mu    sync.Mutex
-	rows  map[string]fakeRow // source\x00id
-	state map[string][]byte
+	mu           sync.Mutex
+	rows         map[string]fakeRow // source\x00id
+	state        map[string][]byte
+	pendingCalls int
+	purgeCalls   int
 }
 
 func newFake() *fakeStore { return &fakeStore{rows: map[string]fakeRow{}, state: map[string][]byte{}} }
@@ -36,6 +38,7 @@ func (f *fakeStore) insert(_ context.Context, src, id string, p []byte) error {
 func (f *fakeStore) pending(_ context.Context, src string, limit int) ([]outboxRow, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.pendingCalls++
 	var rs []fakeRow
 	for k, r := range f.rows {
 		if strings.HasPrefix(k, src+"\x00") {
@@ -67,6 +70,7 @@ func (f *fakeStore) remove(_ context.Context, src string, ids []string) error {
 func (f *fakeStore) purge(_ context.Context, src string, before time.Time) (int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.purgeCalls++
 	var n int64
 	for k, r := range f.rows {
 		if strings.HasPrefix(k, src+"\x00") && r.created.Before(before) {
@@ -209,4 +213,28 @@ func TestStateWithoutDatabaseIsNoOp(t *testing.T) {
 		t.Fatal("no database must report false")
 	}
 	c.Close(context.Background())
+}
+
+func TestIdleDatabaseIsNotPolledEveryFlush(t *testing.T) {
+	fs := newFake()
+	s := &sink{}
+	srv := httptest.NewServer(s)
+	defer srv.Close()
+	c := New(Config{URL: srv.URL, Key: "k", Source: "unit", Flush: 15 * time.Millisecond, store: fs})
+	time.Sleep(150 * time.Millisecond) // ~10 flush ticks while idle
+	fs.mu.Lock()
+	idlePending, idlePurge := fs.pendingCalls, fs.purgeCalls
+	fs.mu.Unlock()
+	if idlePending != 1 || idlePurge != 1 {
+		t.Fatalf("idle polls pending=%d purge=%d, want 1 and 1", idlePending, idlePurge)
+	}
+	c.Event(Event{ID: "e1", Metric: "m"})
+	deadline := time.Now().Add(2 * time.Second)
+	for s.n() < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	c.Close(context.Background())
+	if s.n() != 1 {
+		t.Fatalf("delivered=%d, want 1", s.n())
+	}
 }

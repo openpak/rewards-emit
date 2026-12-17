@@ -154,5 +154,8 @@ func (c *Client) EnqueueTx(ctx context.Context, tx pgx.Tx, e Event) error {
 		return err
 	}
 	_, err = tx.Exec(ctx, `INSERT INTO emit.outbox(source,event_id,payload) VALUES($1,$2,$3) ON CONFLICT DO NOTHING`, c.cfg.Source, e.ID, payload)
+	if err == nil {
+		c.dbDirty.Store(true)
+	}
 	return err
 }
